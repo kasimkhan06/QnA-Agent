@@ -1,84 +1,86 @@
-from langchain_community.vectorstores import FAISS
+import os
+from dotenv import load_dotenv
 from langchain_core.documents import Document
-from langchain_core.runnables import Runnable, RunnableLambda, RunnablePassthrough
-from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda, RunnablePassthrough
+from langchain_openai import ChatOpenAI
 
 from src.chunker import chunk_document
-from src.retriever import (
-    build_vectorstore,
-    get_retriever,
-    initialize_embeddings,
-    search_with_scores,
-)
+from src.retriever import create_knn_index, find_similar, get_all_document_paths
+
+load_dotenv()
 
 
-def ingest_pdf(
-    document_path: str,
-    embeddings: HuggingFaceEmbeddings,
-    chunk_size: int = 800,
-    chunk_overlap: int = 120,
-) -> tuple[list[Document], FAISS]:
-    """Load a PDF, recursively split it into Documents, and build a FAISS vector store."""
-    chunks = chunk_document(
-        document_path=document_path,
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
+def format_chunks(scored_docs: list[tuple[Document, float]]) -> str:
+    """Formats the scored docs into Strings so that it can be passed in LCEL"""
+    formatted = []
+    for idx, (doc, score) in enumerate(scored_docs):
+        source = os.path.basename(doc.metadata.get("source", "unknown"))
+        page = doc.metadata.get("page", "N/A")
+        formatted.append(
+            f"[Chunk:{idx} | Source:{source}] | Page:{page} | Score:{score:.4f}\n"
+            f"Content:{doc.page_content}"
+        )
+    return "\n\n---\n\n".join(formatted)
+
+
+def build_rag_chain(knn_index, top_k: int = 5, model_name: str = "gpt-4o-mini"):
+    """Assemble an LCEL RAG chain: Retrieve -> Format -> Prompt -> ChatOpenAI -> StrOutParser"""
+    "#1 : Create a Runnable for Customer Retrieval Function"
+    retriever_runnable = RunnableLambda(
+        lambda query: find_similar(index=knn_index, query=query, top_k=top_k)
     )
 
-    if not chunks:
-        raise ValueError(f"No extractable text found in {document_path}.")
+    # 2 : Gounded System + Human Prompt
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are a technical AI research assistant. Answer the user's question "
+                "using ONLY the provided context chunks from research papers. "
+                "Cite the source filename and page number for key claims. "
+                "If the context does not contain enough information, say so clearly.",
+            ),
+            (
+                "human",
+                "Context:\n{context}\n\nQuestion: {question}",
+            ),
+        ]
+    )
 
-    vectorstore = build_vectorstore(chunks=chunks, embeddings=embeddings)
-    return chunks, vectorstore
+    # 3 Initialize the model
+    llm = ChatOpenAI(model=model_name, temperature=0)
 
-
-def format_docs(docs: list[Document]) -> str:
-    """Format retrieved Document chunks into a single readable context block."""
-    return "\n\n---\n\n".join(doc.page_content for doc in docs)
-
-
-def build_retrieval_chain(vectorstore: FAISS, top_k: int = 5) -> Runnable:
-    """Build an LCEL retrieval chain returning question, raw docs, and formatted context."""
-    retriever = get_retriever(vectorstore=vectorstore, top_k=top_k)
-
-    retrieval_chain = {
-        "docs": retriever,
-        "question": RunnablePassthrough(),
-    } | RunnableLambda(
-        lambda x: {
-            "question": x["question"],
-            "docs": x["docs"],
-            "context": format_docs(x["docs"]),
+    # 4 LCEL Pipeline
+    rag_chain = (
+        {
+            "context": retriever_runnable | RunnableLambda(format_chunks),
+            "question": RunnablePassthrough(),
         }
+        | prompt
+        | llm
+        | StrOutputParser()
     )
-    return retrieval_chain
+
+    return rag_chain
 
 
 if __name__ == "__main__":
-    document_path = "data/English_ArRaheeq_AlMakhtum_THE_SEALED_NECTAR.pdf"
+    documents_path = get_all_document_paths()
 
-    # 1. Initialize embeddings once
-    embeddings = initialize_embeddings()
+    all_doc_chunks = []
+    for doc_path in documents_path:
+        all_doc_chunks.extend(
+            chunk_document(document_path=doc_path, chunk_size=1500, chunk_overlap=200)
+        )
 
-    # 2. Ingest PDF into LangChain FAISS vector store
-    chunks, vectorstore = ingest_pdf(
-        document_path=document_path,
-        embeddings=embeddings,
-        chunk_size=800,
-        chunk_overlap=120,
-    )
-    print(f"Indexed {len(chunks)} chunks into FAISS.")
+    knn_index = create_knn_index(chunks=all_doc_chunks)
+    rag_chain = build_rag_chain(knn_index=knn_index, top_k=5)
 
-    # 3. Invoke the LCEL retrieval chain
-    question = "What happened during the Treaty of Hudaybiyyah?"
-    chain = build_retrieval_chain(vectorstore=vectorstore, top_k=5)
-    response = chain.invoke(question)
+    query = "How does Self Attention Work?"
+    answer = rag_chain.invoke(query)
 
-    print(f"\nQuery: {response['question']}\n")
-    for rank, doc in enumerate(response["docs"], start=1):
-        print(f"#{rank} | Metadata: {doc.metadata}")
-        print(doc.page_content[:250] + "...\n")
-
-    # Optional: Inspect cosine similarity scores
-    scored_results = search_with_scores(question, vectorstore=vectorstore, top_k=5)
-    print("Top cosine scores:", [round(float(score), 4) for _, score in scored_results])
+    print(f"Question: {query}\n")
+    print("Answer:\n")
+    print(answer)

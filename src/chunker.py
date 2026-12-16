@@ -6,7 +6,7 @@ def chunk_document(document_path: str, chunk_size: int = 800, chunk_overlap: int
     """preprocesses the document"""
 
     loader = PyPDFLoader(
-        document_path, mode="single"
+        document_path
     )  # import the entire document as single document instead of pages mode='single'
     docs = loader.load()
 
@@ -20,5 +20,4 @@ def chunk_document(document_path: str, chunk_size: int = 800, chunk_overlap: int
 
 if __name__ == "__main__":
 
-    document_path = "data/English_ArRaheeq_AlMakhtum_THE_SEALED_NECTAR.pdf"
-    chunks = chunk_document(document_path)
+    print("Chunker.py File")
