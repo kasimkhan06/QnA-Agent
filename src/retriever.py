@@ -1,70 +1,70 @@
-import faiss
-import numpy as np
-from sentence_transformers import SentenceTransformer
+import os
+from dotenv import load_dotenv
+from langchain_community.vectorstores import FAISS
+from langchain_community.vectorstores.utils import DistanceStrategy
+from langchain_core.documents import Document
+from langchain_openai import OpenAIEmbeddings
+
+from src.chunker import chunk_document
+
+load_dotenv()
 
 
-def initialize_models(embedding_model: str = "Qwen/Qwen3-Embedding-0.6B") -> SentenceTransformer:
-    """Initializes and returns the bi-encoder model."""
-    return SentenceTransformer(embedding_model)
+def create_knn_index(
+    chunks: list[Document],
+    model_name: str = "text-embedding-3-small",
+) -> FAISS:
+    """Create a FAISS IndexFlatIP using OpenAI embeddings."""
+    embedding_model = OpenAIEmbeddings(model=model_name)
+
+    return FAISS.from_documents(
+        chunks,
+        embedding=embedding_model,
+        distance_strategy=DistanceStrategy.MAX_INNER_PRODUCT,
+    )
 
 
-def prepare_data(chunks: list[dict]) -> list[str]:
-    """Convert textual chunks with metadata into a list of strings."""
-    return [chunk["text"] for chunk in chunks]
+def find_similar(
+    index: FAISS, query: str, top_k: int = 3
+) -> list[tuple[Document, float]]:
+    """Find similar chunks with cosine similarity scores."""
+    return index.similarity_search_with_score(query, k=top_k)
 
 
-def generate_embeddings(text: list[str], embedding_model: SentenceTransformer) -> np.ndarray:
-    """Generates L2-normalized float32 embeddings for document chunks."""
-    return embedding_model.encode_document(
-        text,
-        batch_size=16,
-        convert_to_numpy=True,
-        normalize_embeddings=True,
-        show_progress_bar=True,
-    ).astype("float32")
+def get_all_document_paths(data_dir: str = "data/") -> list[str]:
+    """Return paths for all PDFs in data_dir."""
+    file_paths = []
+    for root, _, files in os.walk(data_dir):
+        for file in sorted(files):
+            if file.lower().endswith(".pdf"):
+                file_paths.append(os.path.join(root, file))
+    return file_paths
 
 
-def store_embeddings(document_embeddings: np.ndarray) -> faiss.IndexFlatIP:
-    """Stores document embeddings in a FAISS exact inner-product index."""
-    dim = document_embeddings.shape[1]
-    index = faiss.IndexFlatIP(dim)
-    index.add(document_embeddings)
-    return index
+def get_all_document_paths(data_dir: str = "data/") -> list[str]:
+    """Returns the path for all PDFs in data_dir."""
+    file_paths = []
+    for root, _, files in os.walk(data_dir):
+        for file in sorted(files):
+            if file.lower().endswith(".pdf"):
+                file_paths.append(os.path.join(root, file))
+    return file_paths
 
 
-def process_query(query: str, embedding_model: SentenceTransformer) -> np.ndarray:
-    """Encodes a user query into a 2D normalized float32 embedding."""
-    return embedding_model.encode_query(
-        [query],
-        normalize_embeddings=True,
-        convert_to_numpy=True,
-    ).astype("float32")
+if __name__ == "__main__":
+    documents_path = get_all_document_paths()
 
-
-def find_similarity(
-        query_embedding: np.ndarray,
-        index: faiss.IndexFlatIP,
-        chunks: list[dict],
-        top_k: int = 5,
-    ) -> list[dict]:
-    """Finds top-k most similar chunks for a query embedding."""
-    if not chunks:
-        return []
-
-    k = min(top_k, len(chunks))
-    scores, indices = index.search(query_embedding, k)
-
-    matched_chunks = []
-    for score, idx in zip(scores[0], indices[0]):
-        if idx == -1:
-            continue
-        matched_chunks.append(
-            {
-                "idx": int(idx),
-                "score": float(score),
-                "source": chunks[idx].get("source_name", ""),
-                "page_no": chunks[idx]["page_no"],
-                "text": chunks[idx]["text"],
-            }
+    all_doc_chunks = []
+    for doc_path in documents_path:
+        all_doc_chunks.extend(
+            chunk_document(document_path=doc_path, chunk_size=1500, chunk_overlap=200)
         )
-    return matched_chunks
+
+    query = "How does Self Attention Work?"
+
+    knn_index = create_knn_index(chunks=all_doc_chunks)
+
+    similar_docs = find_similar(knn_index, query=query, top_k=5)
+
+    print(similar_docs[0][0].page_content)
+    print(f"\n\n\n\nScore : {similar_docs[0][1]}")
